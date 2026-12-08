@@ -1,17 +1,36 @@
 use std::sync::LazyLock;
 
 use log::info;
-use mdbook::book::Book;
-use mdbook::book::SectionNumber;
-use mdbook::errors::Error;
-use mdbook::preprocess::{Preprocessor, PreprocessorContext};
-use mdbook::BookItem;
+use mdbook_preprocessor::book::{Book, BookItem, SectionNumber};
+use mdbook_preprocessor::errors::Error;
+use mdbook_preprocessor::{Preprocessor, PreprocessorContext};
+use serde::Deserialize;
 
 use regex::{Captures, Regex};
 pub struct Private;
 
 const STYLE_CONTENT: &str = "position: relative; padding: 20px 20px;";
 const STYLE_NOTICE: &str = "position: absolute; top: 0; right: 5px; font-size: 80%; opacity: 0.4;";
+
+#[derive(Deserialize)]
+#[serde(default, rename_all = "kebab-case")]
+struct PrivateConfig {
+    remove: bool,
+    style: bool,
+    notice: String,
+    chapter_prefix: String,
+}
+
+impl Default for PrivateConfig {
+    fn default() -> Self {
+        Self {
+            remove: false,
+            style: true,
+            notice: "CONFIDENTIAL".into(),
+            chapter_prefix: "_".into(),
+        }
+    }
+}
 
 impl Private {
     pub fn new() -> Private {
@@ -33,30 +52,8 @@ impl Preprocessor for Private {
     fn run(&self, ctx: &PreprocessorContext, mut book: Book) -> Result<Book, Error> {
         info!("Running mdbook-private preprocessor");
 
-        // Handle preprocessor configuration
-        let mut remove = false;
-        let mut style = true;
-        let mut notice = "CONFIDENTIAL";
-        let mut prefix = "_";
-        if let Some(private_cfg) = ctx.config.get_preprocessor(self.name()) {
-            if private_cfg.contains_key("remove") {
-                let cfg_remove = private_cfg.get("remove").unwrap();
-                remove = cfg_remove.as_bool().unwrap();
-            }
-            if private_cfg.contains_key("style") {
-                let cfg_style = private_cfg.get("style").unwrap();
-                style = cfg_style.as_bool().unwrap();
-
-                if private_cfg.contains_key("notice") {
-                    let cfg_notice = private_cfg.get("notice").unwrap();
-                    notice = cfg_notice.as_str().unwrap();
-                }
-            }
-            if private_cfg.contains_key("chapter-prefix") {
-                let cfg_prefix = private_cfg.get("chapter-prefix").unwrap();
-                prefix = cfg_prefix.as_str().unwrap();
-            }
-        }
+        let key = format!("preprocessor.{}", self.name());
+        let config: PrivateConfig = ctx.config.get(&key)?.unwrap_or_default();
 
         static RE: LazyLock<Regex> = LazyLock::new(|| {
             Regex::new(r"<!--\s*private\b\s*[\r?\n]?((?s).*?)[\r?\n]?\s*-->[\r?\n]?").unwrap()
@@ -66,14 +63,14 @@ impl Preprocessor for Private {
         book.for_each_mut(|item: &mut BookItem| {
             if let BookItem::Chapter(ref mut chapter) = *item {
                 info!("Processing chapter '{}'", &chapter.name);
-                let result = if remove {
+                let result = if config.remove {
                     RE.replace_all(chapter.content.as_str(), "")
                 } else {
                     RE.replace_all(chapter.content.as_str(), |caps: &Captures| {
-                        if style {
+                        if config.style {
                             format!(
                                 "<blockquote style='{}'><span style='{}'>{}</span>{}</blockquote>\n",
-                                &STYLE_CONTENT, STYLE_NOTICE, &notice, &caps[1]
+                                &STYLE_CONTENT, STYLE_NOTICE, &config.notice, &caps[1]
                             )
                         } else {
                             caps[1].to_string() + "\n"
@@ -86,11 +83,11 @@ impl Preprocessor for Private {
         });
 
         // Handle private chapters
-        if remove {
+        if config.remove {
             let mut private_book = Book::new();
-            book.sections
+            book.items
                 .iter()
-                .filter_map(|section| process_item(section.clone(), prefix))
+                .filter_map(|section| process_item(section.clone(), &config.chapter_prefix))
                 .for_each(|item| {
                     private_book.push_item(item);
                 });
@@ -103,8 +100,8 @@ impl Preprocessor for Private {
         Ok(book)
     }
 
-    fn supports_renderer(&self, renderer: &str) -> bool {
-        renderer != "not-supported"
+    fn supports_renderer(&self, renderer: &str) -> Result<bool, Error> {
+        Ok(renderer != "not-supported")
     }
 }
 
@@ -120,7 +117,7 @@ fn update_section_numbers(book: &mut Book) {
                 if chapter.number.is_some() {
                     // Only renumber numbered chapters
                     current_number.push(section_counter);
-                    chapter.number = Some(SectionNumber(current_number.clone()));
+                    chapter.number = Some(SectionNumber::new(current_number.clone()));
                     update_chapter_numbers(&mut chapter.sub_items, current_number);
                     current_number.pop();
                     section_counter += 1;
@@ -129,7 +126,7 @@ fn update_section_numbers(book: &mut Book) {
         }
     }
 
-    update_chapter_numbers(&mut book.sections, &mut current_number);
+    update_chapter_numbers(&mut book.items, &mut current_number);
 }
 
 fn process_item(item: BookItem, prefix: &str) -> Option<BookItem> {
@@ -174,7 +171,6 @@ mod test {
                         "book": {
                             "authors": ["AUTHOR"],
                             "language": "en",
-                            "multilingual": false,
                             "src": "src",
                             "title": "TITLE"
                         },
@@ -188,7 +184,7 @@ mod test {
                     "mdbook_version": "0.4.21"
                 },
                 {
-                    "sections": [
+                    "items": [
                         {
                             "Chapter": {
                                 "name": "Chapter 1",
@@ -200,8 +196,7 @@ mod test {
                                 "parent_names": []
                             }
                         }
-                    ],
-                    "__non_exhaustive": null
+                    ]
                 }
             ]"##;
         let output_json = r##"[
@@ -211,7 +206,6 @@ mod test {
                         "book": {
                             "authors": ["AUTHOR"],
                             "language": "en",
-                            "multilingual": false,
                             "src": "src",
                             "title": "TITLE"
                         },
@@ -225,7 +219,7 @@ mod test {
                     "mdbook_version": "0.4.21"
                 },
                 {
-                    "sections": [
+                    "items": [
                         {
                             "Chapter": {
                                 "name": "Chapter 1",
@@ -237,16 +231,14 @@ mod test {
                                 "parent_names": []
                             }
                         }
-                    ],
-                    "__non_exhaustive": null
+                    ]
                 }
             ]"##;
         let input_json = input_json.as_bytes();
         let output_json = output_json.as_bytes();
 
-        let (ctx, book) = mdbook::preprocess::CmdPreprocessor::parse_input(input_json).unwrap();
-        let (_, expected_book) =
-            mdbook::preprocess::CmdPreprocessor::parse_input(output_json).unwrap();
+        let (ctx, book) = mdbook_preprocessor::parse_input(input_json).unwrap();
+        let (_, expected_book) = mdbook_preprocessor::parse_input(output_json).unwrap();
 
         let result = Private::new().run(&ctx, book);
         assert!(result.is_ok());
@@ -264,7 +256,6 @@ mod test {
                         "book": {
                             "authors": ["AUTHOR"],
                             "language": "en",
-                            "multilingual": false,
                             "src": "src",
                             "title": "TITLE"
                         },
@@ -276,7 +267,7 @@ mod test {
                     "mdbook_version": "0.4.21"
                 },
                 {
-                    "sections": [
+                    "items": [
                         {
                             "Chapter": {
                                 "name": "Chapter 1",
@@ -288,8 +279,7 @@ mod test {
                                 "parent_names": []
                             }
                         }
-                    ],
-                    "__non_exhaustive": null
+                    ]
                 }
             ]"##;
         let output_json = r##"[
@@ -299,7 +289,6 @@ mod test {
                         "book": {
                             "authors": ["AUTHOR"],
                             "language": "en",
-                            "multilingual": false,
                             "src": "src",
                             "title": "TITLE"
                         },
@@ -311,7 +300,7 @@ mod test {
                     "mdbook_version": "0.4.21"
                 },
                 {
-                    "sections": [
+                    "items": [
                         {
                             "Chapter": {
                                 "name": "Chapter 1",
@@ -323,16 +312,14 @@ mod test {
                                 "parent_names": []
                             }
                         }
-                    ],
-                    "__non_exhaustive": null
+                    ]
                 }
             ]"##;
         let input_json = input_json.as_bytes();
         let output_json = output_json.as_bytes();
 
-        let (ctx, book) = mdbook::preprocess::CmdPreprocessor::parse_input(input_json).unwrap();
-        let (_, expected_book) =
-            mdbook::preprocess::CmdPreprocessor::parse_input(output_json).unwrap();
+        let (ctx, book) = mdbook_preprocessor::parse_input(input_json).unwrap();
+        let (_, expected_book) = mdbook_preprocessor::parse_input(output_json).unwrap();
 
         let result = Private::new().run(&ctx, book);
         assert!(result.is_ok());
@@ -350,7 +337,6 @@ mod test {
                         "book": {
                             "authors": ["AUTHOR"],
                             "language": "en",
-                            "multilingual": false,
                             "src": "src",
                             "title": "TITLE"
                         },
@@ -364,7 +350,7 @@ mod test {
                     "mdbook_version": "0.4.21"
                 },
                 {
-                    "sections": [
+                    "items": [
                         {
                             "Chapter": {
                                 "name": "Chapter 1",
@@ -376,8 +362,7 @@ mod test {
                                 "parent_names": []
                             }
                         }
-                    ],
-                    "__non_exhaustive": null
+                    ]
                 }
             ]"##;
         let output_json = r##"[
@@ -387,7 +372,6 @@ mod test {
                         "book": {
                             "authors": ["AUTHOR"],
                             "language": "en",
-                            "multilingual": false,
                             "src": "src",
                             "title": "TITLE"
                         },
@@ -401,7 +385,7 @@ mod test {
                     "mdbook_version": "0.4.21"
                 },
                 {
-                    "sections": [
+                    "items": [
                         {
                             "Chapter": {
                                 "name": "Chapter 1",
@@ -413,17 +397,15 @@ mod test {
                                 "parent_names": []
                             }
                         }
-                    ],
-                    "__non_exhaustive": null
+                    ]
                 }
             ]"##;
 
         let input_json = input_json.as_bytes();
         let output_json = output_json.as_bytes();
 
-        let (ctx, book) = mdbook::preprocess::CmdPreprocessor::parse_input(input_json).unwrap();
-        let (_, expected_book) =
-            mdbook::preprocess::CmdPreprocessor::parse_input(output_json).unwrap();
+        let (ctx, book) = mdbook_preprocessor::parse_input(input_json).unwrap();
+        let (_, expected_book) = mdbook_preprocessor::parse_input(output_json).unwrap();
 
         let result = Private::new().run(&ctx, book);
         assert!(result.is_ok());
@@ -441,7 +423,6 @@ mod test {
                         "book": {
                             "authors": ["AUTHOR"],
                             "language": "en",
-                            "multilingual": false,
                             "src": "src",
                             "title": "TITLE"
                         },
@@ -453,7 +434,7 @@ mod test {
                     "mdbook_version": "0.4.21"
                 },
                 {
-                    "sections": [
+                    "items": [
                         {
                             "Chapter": {
                                 "name": "Chapter 1",
@@ -465,8 +446,7 @@ mod test {
                                 "parent_names": []
                             }
                         }
-                    ],
-                    "__non_exhaustive": null
+                    ]
                 }
             ]"##;
         let output_json = r##"[
@@ -476,7 +456,6 @@ mod test {
                         "book": {
                             "authors": ["AUTHOR"],
                             "language": "en",
-                            "multilingual": false,
                             "src": "src",
                             "title": "TITLE"
                         },
@@ -488,7 +467,7 @@ mod test {
                     "mdbook_version": "0.4.21"
                 },
                 {
-                    "sections": [
+                    "items": [
                         {
                             "Chapter": {
                                 "name": "Chapter 1",
@@ -500,16 +479,14 @@ mod test {
                                 "parent_names": []
                             }
                         }
-                    ],
-                    "__non_exhaustive": null
+                    ]
                 }
             ]"##;
         let input_json = input_json.as_bytes();
         let output_json = output_json.as_bytes();
 
-        let (ctx, book) = mdbook::preprocess::CmdPreprocessor::parse_input(input_json).unwrap();
-        let (_, expected_book) =
-            mdbook::preprocess::CmdPreprocessor::parse_input(output_json).unwrap();
+        let (ctx, book) = mdbook_preprocessor::parse_input(input_json).unwrap();
+        let (_, expected_book) = mdbook_preprocessor::parse_input(output_json).unwrap();
 
         let result = Private::new().run(&ctx, book);
         assert!(result.is_ok());
@@ -527,7 +504,6 @@ mod test {
                     "book": {
                         "authors": ["AUTHOR"],
                         "language": "en",
-                        "multilingual": false,
                         "src": "src",
                         "title": "TITLE"
                     },
@@ -539,7 +515,7 @@ mod test {
                 "mdbook_version": "0.4.32"
               },
               {
-                "sections": [
+                "items": [
                   {
                     "Chapter": {
                       "name": "Chapter 1",
@@ -586,8 +562,7 @@ mod test {
                       "parent_names": []
                     }
                   }
-                ],
-                "__non_exhaustive": null
+                ]
               }
             ]"##;
         let output_json = r##"[
@@ -597,7 +572,6 @@ mod test {
                     "book": {
                         "authors": ["AUTHOR"],
                         "language": "en",
-                        "multilingual": false,
                         "src": "src",
                         "title": "TITLE"
                     },
@@ -609,7 +583,7 @@ mod test {
                 "mdbook_version": "0.4.32"
               },
               {
-                "sections": [
+                "items": [
                   {
                     "Chapter": {
                       "name": "Chapter 1",
@@ -656,17 +630,15 @@ mod test {
                       "parent_names": []
                     }
                   }
-                ],
-                "__non_exhaustive": null
+                ]
               }
             ]"##;
 
         let input_json = input_json.as_bytes();
         let output_json = output_json.as_bytes();
 
-        let (ctx, book) = mdbook::preprocess::CmdPreprocessor::parse_input(input_json).unwrap();
-        let (_, expected_book) =
-            mdbook::preprocess::CmdPreprocessor::parse_input(output_json).unwrap();
+        let (ctx, book) = mdbook_preprocessor::parse_input(input_json).unwrap();
+        let (_, expected_book) = mdbook_preprocessor::parse_input(output_json).unwrap();
 
         let result = Private::new().run(&ctx, book);
         assert!(result.is_ok());
@@ -684,7 +656,6 @@ mod test {
                     "book": {
                         "authors": ["AUTHOR"],
                         "language": "en",
-                        "multilingual": false,
                         "src": "src",
                         "title": "TITLE"
                     },
@@ -698,7 +669,7 @@ mod test {
                 "mdbook_version": "0.4.32"
               },
               {
-                "sections": [
+                "items": [
                   {
                     "Chapter": {
                       "name": "Chapter 1",
@@ -745,8 +716,7 @@ mod test {
                       "parent_names": []
                     }
                   }
-                ],
-                "__non_exhaustive": null
+                ]
               }
             ]"##;
         let output_json = r##"[
@@ -756,7 +726,6 @@ mod test {
                     "book": {
                         "authors": ["AUTHOR"],
                         "language": "en",
-                        "multilingual": false,
                         "src": "src",
                         "title": "TITLE"
                     },
@@ -770,7 +739,7 @@ mod test {
                 "mdbook_version": "0.4.32"
               },
               {
-                "sections": [
+                "items": [
                   {
                     "Chapter": {
                       "name": "Chapter 1",
@@ -782,17 +751,15 @@ mod test {
                       "parent_names": []
                     }
                   }
-                ],
-                "__non_exhaustive": null
+                ]
               }
             ]"##;
 
         let input_json = input_json.as_bytes();
         let output_json = output_json.as_bytes();
 
-        let (ctx, book) = mdbook::preprocess::CmdPreprocessor::parse_input(input_json).unwrap();
-        let (_, expected_book) =
-            mdbook::preprocess::CmdPreprocessor::parse_input(output_json).unwrap();
+        let (ctx, book) = mdbook_preprocessor::parse_input(input_json).unwrap();
+        let (_, expected_book) = mdbook_preprocessor::parse_input(output_json).unwrap();
 
         let result = Private::new().run(&ctx, book);
         assert!(result.is_ok());
@@ -810,7 +777,6 @@ mod test {
                     "book": {
                         "authors": ["AUTHOR"],
                         "language": "en",
-                        "multilingual": false,
                         "src": "src",
                         "title": "TITLE"
                     },
@@ -824,7 +790,7 @@ mod test {
                 "mdbook_version": "0.4.32"
               },
               {
-                "sections": [
+                "items": [
                   { 
                     "Chapter": {
                       "name": "Intro",
@@ -904,8 +870,7 @@ mod test {
                       "parent_names": []
                     }
                   }
-                ],
-                "__non_exhaustive": null
+                ]
               }
             ]"##;
         let output_json = r##"[
@@ -915,7 +880,6 @@ mod test {
                     "book": {
                         "authors": ["AUTHOR"],
                         "language": "en",
-                        "multilingual": false,
                         "src": "src",
                         "title": "TITLE"
                     },
@@ -929,7 +893,7 @@ mod test {
                 "mdbook_version": "0.4.32"
               },
               {
-                "sections": [
+                "items": [
                   {
                     "Chapter": {
                       "name": "Intro",
@@ -975,17 +939,15 @@ mod test {
                       "parent_names": []
                     }
                   }
-                ],
-                "__non_exhaustive": null
+                ]
               }
             ]"##;
 
         let input_json = input_json.as_bytes();
         let output_json = output_json.as_bytes();
 
-        let (ctx, book) = mdbook::preprocess::CmdPreprocessor::parse_input(input_json).unwrap();
-        let (_, expected_book) =
-            mdbook::preprocess::CmdPreprocessor::parse_input(output_json).unwrap();
+        let (ctx, book) = mdbook_preprocessor::parse_input(input_json).unwrap();
+        let (_, expected_book) = mdbook_preprocessor::parse_input(output_json).unwrap();
 
         let result = Private::new().run(&ctx, book);
         assert!(result.is_ok());
